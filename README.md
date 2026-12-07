@@ -1,386 +1,214 @@
-# tiny-ai-accelerator
+# Tiny AI Accelerator
 
-**UVM verification and PPA exploration of a parameterized INT8 systolic AI accelerator**
-*(Personal research project: RTL → verification → synthesis → place & route)*
+![RTL regression](https://img.shields.io/badge/RTL%20%2B%20UVM-regression%20passing-2ea043)
+![Physical design](https://img.shields.io/badge/RTL--to--GDS-baseline%20complete-2ea043)
+![Current focus](https://img.shields.io/badge/current%20focus-flow%20optimization-d29922)
 
-![progress](https://img.shields.io/badge/progress-86%25-2ea043?style=for-the-badge)
-![checkpoints](https://img.shields.io/badge/checkpoints-6%20of%207-2ea043?style=for-the-badge)
-![regression](https://img.shields.io/badge/regression-all%20passing-2ea043?style=for-the-badge)
-![next](https://img.shields.io/badge/next-OpenROAD%20PnR%20to%20GDS-d29922?style=for-the-badge)
+## A. Project introduction and progress
 
-![SystemVerilog](https://img.shields.io/badge/RTL-SystemVerilog-1f6feb)
-![PyUVM](https://img.shields.io/badge/verification-PyUVM%20%2B%20cocotb-1f6feb)
-![Icarus](https://img.shields.io/badge/simulator-Icarus%20Verilog-1f6feb)
-![Yosys](https://img.shields.io/badge/synthesis-Yosys%20%2B%20ABC-1f6feb)
-![sky130](https://img.shields.io/badge/PDK-SkyWater%20sky130-1f6feb)
+This project implements and verifies a parameterized, buffered **4 × 4 output-stationary systolic
+accelerator**. It computes matrix multiplication, `C = A × B`, using signed INT8 inputs and 32-bit
+accumulators. The design is parameterized for array dimensions, operand and accumulator widths,
+maximum K, and optional saturation.
 
-A small AI accelerator written in SystemVerilog: a buffered, controller-driven **4×4 output-stationary
-systolic array** computing `C = A × B` on signed INT8 data with 32-bit accumulation. It is verified
-with directed, seeded-random and UVM-style tests (PyUVM + cocotb), and used to study how
-**parallelism (array size)** and **numerical precision (INT4 / INT8 / INT16)** affect
-Area, Fmax, Power and Throughput.
+The project has progressed from RTL and UVM-style verification to a baseline Sky130HD
+RTL-to-GDSII run. The current final goal is to optimize the RTL-to-GDSII flow parameters and
+Tcl/SDC setup.
 
-**Contents:**
-[Checkpoints](#-project-checkpoints) ·
-[At a glance](#-at-a-glance) ·
-[Architecture](#-architecture) ·
-[Verification](#-verification) ·
-[Measured results](#-measured-results-rtl-simulation) ·
-[Synthesis & PPA](#-synthesis-and-ppa) ·
-[Reproduce](#-reproduce) ·
-[Limitations and next steps](#-limitations-and-next-steps)
+| Workstream | Status | Evidence |
+|---|---|---|
+| RTL blocks and integrated top | ✅ Complete | `rtl/`, self-checking SystemVerilog testbenches |
+| PyUVM and cocotb verification | ✅ Complete | `testbench/pyuvm/`, `testbench/cocotb/` |
+| Generic and Sky130 pre-P&R PPA studies | ✅ Baseline complete | Plots in Section C; scripts in `scripts/` |
+| Baseline Sky130HD RTL-to-GDSII | ✅ Complete | GDS generated; KLayout DRC: 0 violations; LVS: netlists match |
+| Flow parameter and Tcl/SDC optimization | 🟡 In progress | Tune and compare implementation settings and constraints |
 
----
+### Design at a glance
 
-## ✅ Project checkpoints
-
-![Project checkpoints](results/01_checkpoints.png)
-
-| # | Checkpoint | Status | Evidence in this repo |
-|---|---|:---:|---|
-| **CP1** | Deploy the accelerator and verify it works | ✅ **DONE** | `testbench/cocotb/accelerator_test.py` (K=3 signed matmul) |
-| **CP2** | Complete the unfinished parts: output memory, input buffers, controller FSM, top | ✅ **DONE** | `rtl/output_memory.sv`, `rtl/input_buffer.sv`, `rtl/controllerFSM.sv`, `rtl/top.sv` |
-| **CP3** | Verify the unfinished parts | ✅ **DONE** | `tb_input_buffer`, `tb_controllerFSM`, `tb_output_memory`, `tb_top` all PASS |
-| **CP4** | UVM verification identification | ✅ **DONE** | `testbench/pyuvm/TODO.md` (verification plan and checklist) |
-| **CP5** | Write and verify UVM tests (PyUVM + cocotb) | ✅ **DONE** | `testbench/pyuvm/`, log in `results/logs/pyuvm_regression.log` |
-| **CP6** | Deploy on GitHub with README and results folder | ✅ **DONE** | this README, `results/plots/`, `results/data/`, `results/logs/` |
-| **CP7** | PnR and physical design to GDS (OpenROAD) | 🟡 **PENDING** | `physical_design/` is still empty; this is the next milestone |
-
-> [!IMPORTANT]
-> **Overall progress: 86 % (6 of 7 checkpoints).** The functional and verification work is complete.
-> **Next checkpoint: CP7**, the OpenROAD flow from floorplan through routing to a GDS.
-
----
-
-## 📌 At a glance
-
-| Parameter | Value |
+| Parameter | Current baseline |
 |---|---|
-| Array | **4 × 4** output-stationary systolic array (16 PEs), parameterized `ROWS`, `COLS`, `IN_W`, `ACC_W`, `K_MAX`, `SAT` |
-| Data type | signed **INT8** inputs, signed **32-bit** accumulators (optional saturation) |
-| Inner dimension | **K = 1 … 64**; K = 0 and K > 64 are rejected with `error` |
-| Compute latency | **K + R + C = K + 8 clock cycles** from `start` to `done` (measured for every K = 1…64) |
-| Peak array throughput | **16 MAC / cycle** (R × C) |
-| Achieved compute utilization | **89 %** of peak at K = 64 (14.2 MAC / cycle) |
-| Host interface | 1 A element + 1 B element written per cycle; 16 result words read back |
-| Largest result observed | 1,048,576 (= (−128)² × 64), no overflow in 32 bits |
-| Functional mismatches | **0** over 7,440 result words in the characterization runs |
-| Regression | **13 / 13** module testbenches + PyUVM suite + cocotb baseline: **PASS** |
-| Synthesis (generic gates, `top`) | 22,917 cells, 5,540 flip-flops |
-| Pre-P&R PPA (sky130, 4×4 INT8) | 84,136 µm², 114 MHz Fmax, 3.6 peak GOPS |
+| Array | 4 × 4 processing elements |
+| Input format | Signed INT8 |
+| Accumulator | Signed 32-bit |
+| K range | 1–64; invalid K values are rejected |
+| Peak array throughput | 16 MAC operations per cycle |
+| RTL configuration | `ROWS=4 COLS=4 IN_W=8 ACC_W=32 K_MAX=64 SAT=0` |
 
----
+The top integrates input buffers, a controller FSM, the systolic array, and output memory.
+Within the array, A values move across each row and B values move down each column. Each
+processing element accumulates one output value.
 
-## 🧱 Architecture
+## B. Reproduce with Makefile, SDC/Tcl, and ORFS commands
 
-```mermaid
-flowchart LR
-    H[Host] -- "A/B writes (1 + 1 per cycle)" --> IB["input_buffer<br/>A: 4×64×8 · B: 64×4×8"]
-    H -- "start, k_len" --> FSM["controllerFSM<br/>IDLE · FEED · WAIT_ARRAY · CAPTURE · COMPLETE"]
-    FSM -- "read_k, in_valid / first / last" --> IB
-    IB -- "A column, B row" --> SA["systolic 4×4<br/>16 PE (MAC) + skew delay lines"]
-    FSM -- "result_capture" --> OM["output_memory<br/>16 × 32-bit"]
-    SA -- "C (flat), array_done" --> OM
-    SA -- "array_done" --> FSM
-    OM -- "result_addr / result_data / result_valid" --> H
-    FSM -- "busy, done, error" --> H
+Run these commands from the repository root.
+
+### RTL simulation and synthesis
+
+```bash
+make sim TOP=top
+make sim TOP=systolic P="ROWS=4 COLS=4"
+make sim-vl TOP=systolic
+make lint TOP=systolic
+make synth TOP=top
 ```
 
-| Block | File | Role |
-|---|---|---|
-| `top` | `rtl/top.sv` | Integration; gates host writes while `busy` |
-| `input_buffer` | `rtl/input_buffer.sv` | Holds all A and B elements for one operation; one K-slice read per cycle |
-| `controllerFSM` | `rtl/controllerFSM.sv` | Validates K, sequences feed / wait / capture, drives `busy`, `done`, `error` |
-| `systolic` | `rtl/systolic.sv` | R×C PE grid; A flows right, B flows down; inputs skewed by row / column |
-| `pe` / `mac` | `rtl/pe.sv`, `rtl/mac.sv` | Processing element and INT8 multiply-accumulate (optional saturation) |
-| `output_memory` | `rtl/output_memory.sv` | Captures all 16 results in parallel; results are hidden while `busy` |
+`make synth` runs generic Yosys synthesis. For the PyUVM test, use the project’s Python
+environment with cocotb and PyUVM installed:
 
-Supporting arithmetic studies live in `rtl/adders/` (ripple-carry, block CLA, Kogge-Stone) and
-`rtl/mac_pipe.sv`, `rtl/mac_csa.sv` (see [Arithmetic studies](#-arithmetic-studies)).
-
----
-
-## 🧪 Verification
-
-Verification is layered: self-checking unit testbenches, a block-level systolic testbench, a top-level
-cocotb baseline, and a PyUVM environment with an independent scoreboard.
-
-![Verification effort](results/05_verification_effort.png)
-
-### Regression summary
-
-| Layer | Test | Checks | Result |
-|---|---|---:|:---:|
-| Unit | `tb_fa` | 8 | ✅ PASS |
-| Unit | `tb_rca` (N = 8) | 20,006 | ✅ PASS |
-| Unit | `tb_cla` (N = 8) | 20,006 | ✅ PASS |
-| Unit | `tb_cla4` | 256 | ✅ PASS |
-| Unit | `tb_ks` (N = 8) | 20,006 | ✅ PASS |
-| Unit | `tb_mac` | 7,060 | ✅ PASS |
-| Unit | `tb_mac_pipe` | 20,000 | ✅ PASS |
-| Unit | `tb_mac_csa` | 40,001 | ✅ PASS |
-| Unit | `tb_input_buffer` | 52 | ✅ PASS |
-| Unit | `tb_controllerFSM` (K = 1, 3, 64; invalid K = 0, 65) | scenarios | ✅ PASS |
-| Unit | `tb_output_memory` (two matrices, signed reads, busy gating, reset) | scenarios | ✅ PASS |
-| Block | `tb_systolic` 4×4 (204 matrices) | 3,264 | ✅ PASS |
-| System | `tb_top` (K = 1, 3, 64; invalid K; reset recovery) | scenarios | ✅ PASS |
-| System | cocotb baseline `accelerator_test.py` (K = 3) | 16 words | ✅ PASS |
-| System | **PyUVM suite** `test_accelerator_uvm.py` | 7 operations × 16 words | ✅ PASS |
-
-### PyUVM environment
-
-```mermaid
-flowchart LR
-    T["AcceleratorDirectedTest<br/>(uvm_test)"] --> ENV["AcceleratorEnvironment"]
-    ENV --> AG["Agent"]
-    AG --> SQR["Sequencer<br/>+ sequences"]
-    AG --> DRV["Driver"]
-    AG --> MON["Monitor"]
-    SQR -- "MatrixOperation items" --> DRV
-    DRV -- "pin-level writes, start, readback" --> DUT[("top (DUT)")]
-    DUT -- "observed host writes, done, results" --> MON
-    MON -- "completed operation" --> SB["Scoreboard<br/>independent C = A × B"]
-    ENV --> SB
+```bash
+cd testbench/pyuvm
+make sim PYTHON=python
+cd ../..
 ```
 
-| Component | File | Responsibility |
-|---|---|---|
-| Transaction | `matrix_item.py` | `MatrixOperation` (K, A, B) and `InvalidKOperation`, with validation |
-| Sequences / sequencer | `Sequencer.py` | `SingleOperationSequence`, `InvalidKSequence`, `BusyWriteIgnoredSequence` |
-| Driver | `Driver.py` | Loads A/B, pulses `start`, waits for `done`, reads results; checks invalid-K behavior |
-| Monitor | `monitor.py` | Observes host writes, completion and result reads |
-| Scoreboard | `scoreboard.py` | Recomputes `C = A × B` independently, compares all 16 words, tracks coverage |
-| Environment / agent | `environment.py`, `agent.py` | Assembles and connects the components |
-| Test | `test_accelerator_uvm.py` | Directed scenarios plus seeded random operations |
+The Sky130 pre-P&R estimate scripts use a local Sky130 PDK installation:
 
-### Scenarios covered (all passing)
+```bash
+scripts/ppa_sky130.sh systolic ROWS=8 COLS=8
+scripts/systolic_sweep.sh
+scripts/adder_depth.sh ks
+```
 
-| Scenario | What it proves |
-|---|---|
-| K = 1 boundary | Smallest legal operation produces correct results |
-| K = 64 boundary | Largest legal operation; full-depth buffers and K counter (last index 63) |
-| Busy-write rejection | Writes to A/B during `busy` are ignored; result stays unchanged |
-| Invalid K = 0 and K = 65 | `error` asserts for one cycle, DUT stays idle, no valid result is produced |
-| Reset recovery | A valid K = 2 operation succeeds after reset |
-| Signed INT8 corners | Operands include −128, 127, −1 and 0 |
-| Seeded random (seed `20261115`) | 3 reproducible random operations; the seed is logged for exact replay |
-| Checker confidence | A deliberate +1 bias on expected `C[0][0]` made the run fail with coordinate, actual, expected and mismatch count; probe removed afterwards (recorded in `testbench/pyuvm/TODO.md`) |
+### ORFS RTL-to-GDSII
 
-**Coverage reported by the scoreboard:** K values `[1, 2, 3, 4, 64]`, data classes
-`[negative, positive, zero]`, signed corners `[-128, 127]`.
+Docker is required. The project wrapper pins the ORFS image, mounts this repository into the
+container, and runs the OpenROAD Flow Scripts stages. Run the full flow, including DRC and LVS:
 
----
+```bash
+./physical_design/orfs/run_docker.sh
+```
 
-## 📈 Measured results (RTL simulation)
+To run and inspect the flow stage by stage:
 
-All numbers in this section come from `testbench/characterize/` (cocotb + Icarus) and are exported to
-`results/data/`. Clock is 10 ns (100 MHz) in simulation; cycle counts are clock-independent.
+```bash
+./physical_design/orfs/run_docker.sh synth
+./physical_design/orfs/run_docker.sh floorplan
+./physical_design/orfs/run_docker.sh place
+./physical_design/orfs/run_docker.sh cts
+./physical_design/orfs/run_docker.sh route
+./physical_design/orfs/run_docker.sh finish
+./physical_design/orfs/run_docker.sh drc
+./physical_design/orfs/run_docker.sh lvs
+```
 
-### Compute latency is exactly K + 8
+The wrapper keeps intermediate and final outputs in `results/orfs/` on the host. The final GDS
+is written to:
 
-![Latency vs K](results/02_latency_vs_k.png)
+```text
+results/orfs/results/sky130hd/tiny_ai_top/base/6_final.gds
+```
 
-Latency was measured for **every** legal K = 1…64 and equals `K + R + C` each time:
-**K** cycles to feed the array, **R + C − 1 = 7** cycles in `WAIT_ARRAY` while the skewed data drains through the grid, and
-**1** capture cycle. `done` pulses on the following cycle.
+### Configuration and Tcl/SDC constraints
 
-### Controller timing
+Edit `physical_design/orfs/config.mk` to change the platform, top module, RTL parameters,
+core utilization, or placement density. The baseline parameter line is:
 
-![FSM timing](results/04_fsm_timing_k4.png)
+```make
+export VERILOG_TOP_PARAMS = ROWS 4 COLS 4 IN_W 8 ACC_W 32 K_MAX 64 SAT 0
+```
 
-### Throughput and utilization
+Timing constraints are in `physical_design/orfs/constraint.sdc`. SDC is Tcl-based; the current
+file creates a 10 ns clock, applies uncertainty and input/output delays, and sets output load.
+The core commands are:
 
-![Throughput vs K](results/03_throughput_vs_k.png)
+```tcl
+create_clock -name core_clock -period 10.0 [get_ports clk]
+set_clock_uncertainty 0.20 [get_clocks core_clock]
+set_input_delay 2.0 -clock core_clock [all_inputs -no_clocks]
+set_output_delay 2.0 -clock core_clock [all_outputs]
+set_load 0.005 [all_outputs]
+```
 
-| K | MACs | Host load (cycles) | Compute (cycles) | Readout (cycles) | Compute MAC/cycle | End-to-end MAC/cycle |
-|--:|--:|--:|--:|--:|--:|--:|
-| 1 | 16 | 4 | 9 | 16 | 1.78 (11 %) | 0.55 (3 %) |
-| 4 | 64 | 16 | 12 | 16 | 5.33 (33 %) | 1.45 (9 %) |
-| 8 | 128 | 32 | 16 | 16 | 8.00 (50 %) | 2.00 (12 %) |
-| 16 | 256 | 64 | 24 | 16 | 10.67 (67 %) | 2.46 (15 %) |
-| 32 | 512 | 128 | 40 | 16 | 12.80 (80 %) | 2.78 (17 %) |
-| 64 | 1024 | 256 | 72 | 16 | **14.22 (89 %)** | **2.98 (19 %)** |
+These are provisional block-level assumptions. Change them to reflect the intended interface and
+clock target before using timing as a system-level target. ORFS invokes its own Tcl scripts for
+synthesis and physical implementation; the commands above are the project's SDC constraints,
+not a replacement for the ORFS flow.
 
-> [!NOTE]
-> **Key finding: the host interface, not the array, limits end-to-end throughput.**
-> The array reaches 89 % of its 16 MAC/cycle peak at K = 64, but loading A and B at one element of each
-> per cycle takes `4K` cycles against `K + 8` cycles of compute, so end-to-end utilization saturates near
-> 19 %. Wider or double-buffered input loading (overlapping the next load with the current compute) is
-> the highest-leverage architectural change.
+## C. Plots and output results
 
-### Stress and robustness
+The checked-in plots summarize verification, latency, throughput, area, and architecture-level
+PPA studies. The PPA tables below are **pre-P&R estimates** unless stated otherwise.
 
-| Test | Operations | Result words compared | Mismatches |
-|---|--:|--:|--:|
-| Full K sweep (K = 1…64, random data) | 64 | 1,024 | **0** |
-| Random stress (random K, uniform INT8) | 300 | 4,800 | **0** |
-| Worst-case magnitude (INT8 extremes only, incl. (−128)² × 64) | 101 | 1,616 | **0** |
-| Invalid K = 0, 65, 100, 127 | 4 | n/a | `error` asserted, `busy` stayed low, `error` cleared next cycle (4 of 4) |
+### Verification and cycle-level characterization
 
----
+The regression includes the unit testbenches, the systolic and top-level tests, and the PyUVM
+suite. The recorded characterization runs compared 7,440 output words with zero mismatches.
 
-## 🔧 Synthesis and PPA
+![Latency by K](results/02_latency_vs_k.png)
 
-### Area breakdown of the integrated design
+![Throughput by K](results/03_throughput_vs_k.png)
 
-![Area breakdown](results/06_area_breakdown_top.png)
+![Controller timing](results/04_fsm_timing_k4.png)
 
-| Block | Generic cells | Share | Flip-flops | Share |
-|---|--:|--:|--:|--:|
-| Systolic array (16 PE + skew) | 12,469 | 54.4 % | 915 | 16.5 % |
-| Input buffers (A + B) | 8,780 | 38.3 % | 4,096 | 73.9 % |
-| Output memory | 1,566 | 6.8 % | 513 | 9.3 % |
-| Controller FSM | 99 | 0.4 % | 16 | 0.3 % |
-| Top glue | 3 | 0.0 % | 0 | 0.0 % |
-| **Total** | **22,917** | | **5,540** | |
+![Verification overview](results/05_verification_effort.png)
 
-*Yosys `synth` + ABC (generic AND/NAND/OR/NOR/XOR/XNOR/MUX), hierarchical, with instance cells
-rolled up per block. Raw reports: `results/logs/synth_top_hier_stat.txt`.*
+### Integrated top synthesis
 
-> [!NOTE]
-> **Storage dominates the flip-flop count.** The A/B input buffers hold 4,096 bits (K_MAX = 64) and account
-> for 74 % of all flip-flops and 38 % of cells, while the compute array is only 17 % of the flip-flops.
-> `K_MAX` is therefore the main area knob of the buffered design.
+Yosys generic synthesis reports 22,917 cells and 5,540 flip-flops for the integrated top.
+The input buffers hold 4,096 bits at K_MAX=64 and are the largest contributor to the flip-flop
+count.
 
-### PPA vs. array size (INT8, ACC_W = 32)
+![Integrated top area breakdown](results/06_area_breakdown_top.png)
 
-![PPA vs array size](results/07_ppa_vs_array_size.png)
+### PPA versus array size
 
-Pre-P&R estimate of the `systolic` array: Yosys + ABC timing-driven mapping to `sky130_fd_sc_hd`
-(tt, 25 °C, 1.8 V), no wire load, 500 ps assumed for clock-to-q + setup.
+Sky130HD typical-corner pre-P&R estimate for the systolic array, INT8, ACC_W=32:
 
-| array | IN_W | ACC_W | cells | FFs | area (µm²) | µm²/PE | fmax (MHz) | delay (ps) | peak GOPS |
-|---|---|---|---|---|---|---|---|---|---|
-| 2x2 | 8 | 32 | 2421 | 183 | 20563 | 5141 | 115 | 8192 | 0.9 |
-| 4x4 | 8 | 32 | 9843 | 819 | 84136 | 5258 | 114 | 8252 | 3.6 |
-| 8x8 | 8 | 32 | 39374 | 3435 | 341107 | 5330 | 117 | 8060 | 15.0 |
-| 16x16 | 8 | 32 | 160343 | 14043 | 1376809 | 5378 | 113 | 8349 | 57.9 |
+![PPA versus array size](results/07_ppa_vs_array_size.png)
 
-Area grows with the number of PEs (area per PE stays flat) while Fmax does not depend on array size: the
-critical path (`a*b + acc`) lies inside one PE and PEs only talk to their neighbours, so throughput scales
-with R×C at a constant clock.
+| Array | Cells | Area (µm²) | Fmax (MHz) | Peak GOPS |
+|---|---:|---:|---:|---:|
+| 2 × 2 | 2,421 | 20,563 | 115 | 0.9 |
+| 4 × 4 | 9,843 | 84,136 | 114 | 3.6 |
+| 8 × 8 | 39,374 | 341,107 | 117 | 15.0 |
+| 16 × 16 | 160,343 | 1,376,809 | 113 | 57.9 |
 
-### PPA vs. precision (4×4, ACC_W = 2·IN_W + 16)
+### PPA versus precision
 
-![PPA vs precision](results/08_ppa_vs_precision.png)
+Pre-P&R estimate for a 4 × 4 array with ACC_W = 2 × IN_W + 16:
 
-| array | IN_W | ACC_W | cells | FFs | area (µm²) | µm²/PE | fmax (MHz) | delay (ps) | peak GOPS |
-|---|---|---|---|---|---|---|---|---|---|
-| 4x4 | 4 | 24 | 4278 | 547 | 39329 | 2458 | 159 | 5771 | 5.1 |
-| 4x4 | 8 | 32 | 9843 | 819 | 84136 | 5258 | 114 | 8252 | 3.6 |
-| 4x4 | 16 | 48 | 28864 | 1363 | 231618 | 14476 | 72 | 13433 | 2.3 |
+![PPA versus precision](results/08_ppa_vs_precision.png)
 
-Peak throughput per area: **INT4 ≈ 130**, **INT8 ≈ 43**, **INT16 ≈ 10** GOPS/mm². Halving the operand width
-roughly halves PE area (the multiplier scales with IN_W²) and shortens the critical path, so low precision
-wins twice.
+| Input width | Accumulator width | Cells | Area (µm²) | Fmax (MHz) | Peak GOPS |
+|---:|---:|---:|---:|---:|---:|
+| INT4 | 24 | 4,278 | 39,329 | 159 | 5.1 |
+| INT8 | 32 | 9,843 | 84,136 | 114 | 3.6 |
+| INT16 | 48 | 28,864 | 231,618 | 72 | 2.3 |
 
-### 🧮 Arithmetic studies
+### Adder depth study
 
 ![Adder depth](results/09_adder_depth.png)
 
-**Adders: logic depth (gate levels, as written) vs. width** (`scripts/adder_depth.sh`)
+The adder study compares ripple-carry, 4-bit block CLA, and Kogge–Stone structures across
+multiple widths. The measured logic-depth and cell-count tradeoffs are shown in the plot.
 
-| N | ripple-carry | block CLA (4-bit) | Kogge-Stone |
-|---|---|---|---|
-| 8  | 15  | 8  | 7  |
-| 16 | 31  | 12 | 9  |
-| 32 | 63  | 20 | 11 |
-| 64 | 127 | 36 | 13 |
-| cells @ 64 | 317 | 596 | 1091 |
+## D. GDSII layout and continuing optimization
 
-Ripple-carry is 2N−1, Kogge-Stone 2·log₂N+1. With the generic gate set and no delay target, ABC optimizes for
-area and rewrites the fast adders into slower ones (Kogge-Stone N=64: 13 → 97 levels), which is why synthesis
-needs a timing constraint, not only a fast architecture.
+The image below shows the initial full-chip view of the routed Sky130HD block layout. The actual
+GDSII file is produced by the ORFS run and is available locally at
+`results/orfs/results/sky130hd/tiny_ai_top/base/6_final.gds`.
 
-**MAC accumulation loop** (generic gates after ABC)
+![Tiny AI Accelerator initial routed GDSII layout](docs/images/tiny-ai-top-layout.png)
 
-| design | stages | longest stage (levels) | cells |
-|---|---|---|---|
-| `mac` | 1 | 59 | 719 |
-| `mac_pipe` | 2 | 52 (accumulate) vs. 30 (multiply) | 749 |
-| `mac_csa` | 2 | 7 (carry-save loop) | 910 |
+### Baseline physical-design results
 
-The feedback loop `acc → adder → acc` cannot be pipelined. Keeping the accumulator in carry-save form leaves
-one full-adder level in the loop and moves the carry-propagate add to the output, where it is needed once per
-dot product.
+| Metric | Initial result |
+|---|---:|
+| Platform corner | Sky130HD, typical, 25 °C, 1.8 V |
+| Mapped synthesis cell area | 265,850 µm² |
+| Final standard-cell area | 297,744 µm² |
+| Core area / die area | 662,547 / 667,889 µm² |
+| Setup slack / hold slack | 0.091 / 0.140 ns |
+| KLayout DRC | 0 violations |
+| KLayout LVS | Netlists match |
 
-**MAC cell count vs. precision** (Yosys, generic gates, ACC_W = 32): IN_W 4 → 384, 8 → 719, 16 → 2019 cells.
-The multiplier grows roughly with IN_W².
+This is a **baseline implementation**, not the end of the physical-design work. Optimization of
+the RTL-to-GDSII flow parameters and Tcl/SDC constraints is continuing. The 10 ns clock, 0.20 ns
+uncertainty, and 2 ns input/output budgets are provisional. The initial run also reported a
+global-route congestion warning during antenna-diode repair, while final detailed routing and
+KLayout DRC completed without reported violations. The GDS is a block-level layout, not a
+pad-framed chip.
 
----
-
-## 🔁 Reproduce
-
-```bash
-# --- module testbenches (Icarus) -------------------------------------------
-make sim TOP=top                          # integrated accelerator
-make sim TOP=systolic P="ROWS=4 COLS=4"   # C = A x B vs. reference model
-make sim-vl TOP=systolic                  # Verilator
-make lint TOP=systolic                    # Verilator -Wall lint
-make synth TOP=top                        # Yosys generic synthesis + cell counts
-
-# --- cocotb / PyUVM (python venv with: pip install cocotb pyuvm) ------------
-python testbench/cocotb/run.py            # direct cocotb baseline (K = 3)
-cd testbench/pyuvm && make sim PYTHON=python   # PyUVM suite (directed + seeded random)
-
-# --- characterization + plots ----------------------------------------------
-python testbench/characterize/run.py      # -> results/data/measurements.json
-python scripts/make_plots.py              # -> results/plots/*.png, results/data/*.csv
-
-# --- PPA (needs the sky130 PDK under $PDK_ROOT, default ~/pdk) --------------
-scripts/ppa_sky130.sh systolic ROWS=8 COLS=8
-scripts/systolic_sweep.sh                 # size and precision PPA tables
-scripts/adder_depth.sh ks                 # adder logic depth vs. width
-```
-
-`TOP` selects the design (default `mac`); the testbench is `testbench/tb_<TOP>.sv`.
-
-### Repository layout
-
-```
-rtl/                  synthesizable SystemVerilog (top, controller, buffers, systolic, PE/MAC, adders)
-testbench/            self-checking SV testbenches (tb_*.sv)
-  cocotb/             direct cocotb baseline
-  pyuvm/              PyUVM environment: item, sequences, driver, monitor, scoreboard, env, test
-  characterize/       K-sweep, stress and timing-trace measurements (feeds the plots)
-synthesis/            Yosys scripts / constraints
-physical_design/      OpenROAD flow configs (CP7, pending)
-scripts/              PPA sweeps, adder depth, make_plots.py
-results/
-  plots/              committed figures used in this README
-  data/               CSV / JSON behind every figure
-  logs/               regression and synthesis reports
-docs/notes/           study notes
-```
-
-### Status by design stage
-
-| Stage | Block | Status |
-|---|---|---|
-| 1 | INT8 MAC unit (`rtl/mac.sv`), optional saturation | ✅ RTL + self-checking TB (Icarus + Verilator) |
-| 1a | Pipelined MAC (`mac_pipe`), carry-save accumulating MAC (`mac_csa`) | ✅ verified against `mac` |
-| 1b | Adder study: ripple-carry, block CLA, Kogge-Stone (`rtl/adders/`) | ✅ exhaustive / random TBs, depth sweep |
-| 2 | Processing Element (`rtl/pe.sv`) | ✅ |
-| 3 | 2×2 systolic array | ✅ |
-| 4 | Parameterized R×C array (`rtl/systolic.sv`) | ✅ verified 2×2 … 8×8, non-square, wrap/saturate |
-| 5 | Input / weight buffers (`rtl/input_buffer.sv`) | ✅ RTL + TB |
-| 6 | Controller FSM (`rtl/controllerFSM.sv`), output memory, top | ✅ RTL + TB + system tests |
-| 6a | PyUVM + cocotb verification environment | ✅ directed + seeded random, scoreboard, coverage |
-| 7 | Logic synthesis (Yosys → sky130 HD) | 🟡 pre-P&R area / delay estimates (array); generic-gate breakdown (top) |
-| 8 | Place & Route (OpenROAD) → GDS | ⏳ **next (CP7)** |
-| 9 | PPA sweeps (size × precision) | 🟡 pre-P&R sweep done |
-
----
-
-## ⚠️ Limitations and next steps
-
-- **CP7: OpenROAD place & route to GDS is not done.** All PPA numbers above are pre-P&R estimates with no wire
-  load. The sky130 sweeps cover the `systolic` array only; the integrated `top` (with its 4,096-bit buffers) has
-  so far only a generic-gate breakdown, not sky130 area or Fmax.
-- **Host loading is the throughput bottleneck** (19 % end-to-end vs. 89 % compute utilization at K = 64). Overlapping
-  load and compute is the biggest improvement available.
-- **PyUVM random coverage is thin.** The 3 seeded random operations drew only K = 3, 1, 64. The characterization
-  sweep covers every K = 1…64 outside the UVM environment; folding a K sweep into the UVM test would close that gap.
-- **Functional coverage is tracked by hand** in the scoreboard (sets of K values, data classes and corners),
-  not with covergroups.
-- Power is not yet estimated; it needs post-P&R switching activity.
+Next, compare changes to floorplan utilization, placement density, timing constraints, and routing
+settings against area, timing, congestion, DRC, and LVS results. Routed size/precision sweeps and
+power estimation remain future work.
